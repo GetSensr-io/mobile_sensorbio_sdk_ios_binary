@@ -25,7 +25,7 @@ target. From another package:
 dependencies: [
     .package(
         url: "https://github.com/GetSensr-io/mobile_sensorbio_sdk_ios_binary.git",
-        exact: "5.0.0"
+        exact: "6.0.0"
     )
 ],
 targets: [
@@ -437,6 +437,21 @@ Spot check is the exception, and keeps its three-way `SB_SpotCheckReportEvent`: 
 
 * **Activity calories.** The server recomputes from its own copy of the HR series and its own 30-day resting-HR baseline, and chooses between two calorie formulas with a deployment flag the client can't see (`SB_WorkoutCalorieFormula` documents this). The computation is ported line-for-line, so the drift is small and confined to the calorie figure — but the number can settle when the server's entry lands. A workout with missing, sparse or implausibly low HR is not under-counted: the model's MET fallback (SB-2735) costs a minute with no HR from the activity's MET, floors an implausibly low or half-rate HR minute at it, and costs the whole workout from MET when HR covers under half its minutes — so an activity with no HR reports calories rather than `0`. The server ships the same fallback behind a deployment flag, off until it is turned on; until then the server's entry can settle a sparse-HR workout lower.
 * **Meditation trend lines.** `hrLinearFit` / `hrvLinearFit` carry a colour encoding improvement against a 30-day baseline. The server draws that baseline from the whole account; the SDK's comes from local sleep history, so a device holding less history than the account produces a lower baseline — or none, in which case the fit is returned uncoloured rather than coloured against a wrong number.
+**Header tiles are composed, not mirrored (SB-2892).** `headerMetrics` no longer passes through whatever the server sent. The list is built to a fixed shape on this side — for a local report and for one fetched back from the server alike — so a workout's header does not change the moment its submission is processed:
+
+| | |
+|---|---|
+| **`Session Time`** | the session's wall clock, `endTimestamp - timestamp`. Renamed from the server's `Session`; the value is unchanged, and it still agrees with the server and with the timeline row's duration chip. |
+| **`Active Time`** | that, less the spans the user paused — what the counter on the recording screen read at End. **Always present**, so the first row of the header is the same three tiles on every activity; with no pauses it simply equals `Session Time`. |
+| **`Calories`**, then `Miles`/`KMs` + `Avg mph`/`Avg kph` for step-based workouts | unchanged. Hosts should wrap the list rather than assume one row — a walking workout now carries five tiles. |
+
+Two notes on where the numbers come from. The server has no active-duration field, but it does send the `pause_segments` it computed at ingest, so the figure is derived rather than absent. And the server emits a tile **also called `Active Time`** with an unrelated meaning — a percentage, `(activeTime / duration) * 100`, which is always exactly `"100%"` because the ingest assigns `Duration = ActiveTime`; it is dropped, so only one tile of that name ever reaches a host.
+
+`SB_MeditationGraph` gets the same split: `duration` stays the wall clock, and **`activeDuration`** (new) is the paused-span-adjusted figure, equal to `duration` when nothing was paused. It is **derived, not stored** — computed from `sessionStart` / `sessionEnd` / `pauseSegments` — so it costs no new key in the persisted report envelope and is correct for meditations recorded before it existed.
+
+The same composition runs on a report read back off a submission row, not only on one fetched from the server. That envelope is a snapshot of how the SDK rendered at the moment the recording finished, and on iOS tapping a timeline row seeds the detail straight from it and skips the fetch — so without this, a report stored before a header change would open with the old tiles forever. Composing on the way out fixes those in place; the rewrite is idempotent and leaves a report it does not recognise alone.
+
+Nothing here asks the server to change. The one number still wholly its own is the timeline row's duration chip, which is the session time on both sides — `WorkoutEntry` carries neither pause segments nor an end timestamp, so it could not be recomputed locally even if we wanted it to be.
 
 
 **The HR series on both is the band's continuous-HR channel.** The band emits two independent HR signals — the per-second continuous-HR stream and the PPG algorithm's own `hr_result` — on different cadences. Activity and meditation graphs take the continuous stream as the series and admit an algorithm sample only where the continuous stream has nothing within 5 s, so the two are never interleaved. Continuous HR is primary because it is what the live-measures upload sends, which keeps the on-device graph and the server's graph the same graph. Earlier builds merged the two on exact timestamp equality; because their cadences differ the merge never collided and both survived, drawing two series as one (SB-2134). HRV and respiration still merge by equality — their two sources are the same `ppg_metrics` packet recorded twice at one timestamp, so every point collides by design.
@@ -566,12 +581,17 @@ iOS and Android emit the same set with the same names, keys and value formats (S
 | `device errored` — one event per error type found in a synced chunk's diagnostic packets, so at most one per `reason` per chunk | `reason` | The error: `BLE Error` · `Watchdog Timer Error` · `PPG Error` · `IMU Overflow Error` · `Algorithm NaN in Accel Buffer Error` |
 | | `packet_bytes` | That type's error packets as uppercase space-separated hex bytes, packets joined by `", "` — e.g. `87 0B 07 0C 01, 87 0B 07 0C 02` |
 | | `epoch` | Band timestamp of the latest packet in the chunk, seconds |
+| `device data key` — one event per data-key diagnostic record (`87 0A 07 3D`) in a synced chunk, in chunk order. A band that fails to make its storage data key logs a record at boot (round 0) and on each retry, every 10 minutes; a record with stage `0` means it recovered | `round` | `0` for the try at boot, `n` for the n-th retry |
+| | `stage` | The stage number: `0`–`5` |
+| | `stage_name` | `made` (0, key made — recovered) · `kek` (1, key derivation failed) · `entropy` (2, entropy collection failed) · `health` (3, entropy rejected by the health test) · `wrap` (4, key wrap failed) · `store` (5, key could not be stored) · `unknown` (any other stage) |
+| | `epoch` | Band timestamp of the record, seconds. Round 0 is logged at boot, often before the band's clock is set, so it can be only a few seconds |
 | `device sync failed` — the SDK NAK'd a sync batch, intermediate or final | `reason` | Always present; see below |
 | | `intermediate` | `true` / `false` |
 | | `number_of_packets_recorded` | Packets the band reported for this sync |
 | | `number_of_packets_synced` | Packets received so far |
 | | `expected_sequence_number` | Only when `reason` is `out_of_sequence` |
 | | `received_wrong_sequence_number` | Only when `reason` is `out_of_sequence` |
+| `device license fetch failed` — configure tried to fetch a Philips sleep-algorithm license key for a band whose license isn't valid, and failed. Configuration carries on without it — the band records no Philips sleep data, so sleep is scored from motion — and the next connect tries again. At most once per connect | `reason` | See below |
 | `device synced` — successful syncs, throttled (see below) | `packet_count` | Packets synced since the last `device synced` |
 | | `number_of_syncs` | Acknowledged batches since the last `device synced` |
 | | `sync_duration` | Their summed duration in seconds, exactly two decimals (e.g. `12.34`) |
@@ -591,6 +611,8 @@ iOS and Android emit the same set with the same names, keys and value formats (S
 | | `sleep_end_epoch` | Sleep end, milliseconds |
 
 **`device sync failed` reasons.** `out_of_sequence` — a batch's sequence number wasn't the previous one + 1 (skipped, duplicated or replayed); the band re-sends from its last ack. `store_in_memory` — the on-device store fell back to memory, so acking would lose the data; repeats every sync until the real store opens. `store_write_failed` — saving the batch's raw sync bytes failed, so acking would lose them; the band re-sends the batch (SB-2526). `unknown` — a NAK with no recorded cause. This event was named `device sync failed due to missing sequence number` before SB-2440.
+
+**`device license fetch failed` reasons** — the same on both platforms. `timeout` — no key within 8 s: the license server took the request and never answered. `connection_failed` — the license server couldn't be reached (no internet, host down) or refused the login. `connection_lost` — the connection dropped before a key arrived. `bad_response` — a reply arrived but held no usable key.
 
 **`device firmware update failed` reasons.** When the band or the Bluetooth layer reported an OTA status, `reason` is that status's lowercase name — the same list on both platforms: `crc_error` · `invalid_header_info` · `invalid_packet_length` · `insufficient_buffer` · `unknown_error` · `status_max` · `app_cancel` · `app_not_enough_data` · `app_missing_objects` · `app_missing_file` · `app_missing_device` · `app_existing_ota`. Otherwise it is an SDK-level code: `not_connected` (no band when the update started) · `not_configured` · `no_update_available` (neither `updateRequired` nor `updateSuggested` was set) · `firmware_not_available` (the server won't serve `latestFirmwareVersion` for this band or organization, or the package isn't one `updateFirmware` can install) · `download_failed` (the version list, link or image download failed in transit) · `unknown`. The Bluetooth layer reports every flash failure as a status — a lost link and its OTA watchdog both arrive as `app_cancel`, an unreadable image as `app_missing_file` — so the SDK-level codes cover only failures outside the flash. A flash whose completing reboot drops the link before the BLE layer reports success is reported as failed (typically `app_cancel`), even though the band may come back on the new firmware.
 
@@ -852,7 +874,7 @@ public func acceptCurrentAgreements() async throws
 
 
 
-> **`signOut()` side effects.** A successful sign-out **unlinks the paired device from the account server-side**, disconnects any connected device, clears the paired-device state, nils out `pairedDevice` / `haveDevice` / `exerciseZoneAttributes`, and wipes the SDK's locally cached user data. The unlink is awaited before the logout RPC (it needs the session's credentials) and is best-effort — if it fails it is logged and the local teardown still completes, so the user is never stranded mid-sign-out. Signing out therefore costs the user their pairing: they re-pair the band on the next sign-in, which is deliberate and matches Android. `signOut()` is the **only** customer-facing way to clear SDK persistence — a wipe without a sign-out would leave in-memory `@Published` state and the BLE connection inconsistent with the cleared cache. Account-deletion flows should call `signOut()` after the delete-account call succeeds.
+> **`signOut()` side effects.** A successful sign-out **unlinks the paired device from the account server-side**, disconnects any connected device, clears the paired-device state, nils out `pairedDevice` / `haveDevice` / `exerciseZoneAttributes`, and wipes the SDK's locally cached user data. It also **discards any recording in flight without submitting it**, by calling `cancelCurrentRecording()` first thing: `activeRecording` is cleared and `recordingState` returns to `.idle` before `signOut()` returns, so the next sign-in has nothing to show or restore. Sign-out doesn't wait for the band stop. A host awaiting that recording gets `CancellationError`. The unlink is awaited before the logout RPC (it needs the session's credentials) and is best-effort — if it fails it is logged and the local teardown still completes, so the user is never stranded mid-sign-out. Signing out therefore costs the user their pairing: they re-pair the band on the next sign-in, which is deliberate and matches Android. `signOut()` is the **only** customer-facing way to clear SDK persistence — a wipe without a sign-out would leave in-memory `@Published` state and the BLE connection inconsistent with the cleared cache. Account-deletion flows should call `signOut()` after the delete-account call succeeds.
 
 ### 4.1 SDK registration (`registerUser`)
 
@@ -1357,8 +1379,22 @@ public func createActivitySession(
     activityName: String,
     startDate: Date,
     duration: TimeInterval
-)
+) throws
+
+public var earliestManualActivityStart: Date { get }
 ```
+
+Inputs the server would refuse are refused up front, and **nothing is queued** — so a session that could never upload never shows up as a "Couldn't sync" card (SB-2866). It throws `SB_ManualActivityError`:
+
+```swift
+public enum SB_ManualActivityError: Error, LocalizedError, Equatable, Sendable {
+    case nonPositiveDuration                      // duration <= 0
+    case startsBeforeEarliest(earliest: Date)     // startDate < earliestManualActivityStart
+    case startsInFuture                           // startDate more than a minute from now
+}
+```
+
+`earliestManualActivityStart` is the signed-in account's creation time, rounded up to the next whole minute. It is never earlier than the server's absolute floor (2001-09-09 UTC), which is also its value when the creation time is unknown. Bound the start-date picker to `earliestManualActivityStart...Date()`, and the `startsBeforeEarliest` / `startsInFuture` cases can't be reached from the UI.
 
 Observable orchestration state — gates the recording UI:
 
@@ -1401,13 +1437,15 @@ Submission still flows automatically. Host viewmodels rebind via `awaitActiveRec
 ```swift
 public var activeRecording: SB_PersistedRecording? { get }
 public func awaitActiveRecordingCompletion() async throws
-public func cancelCurrentRecording()
+@MainActor public func cancelCurrentRecording()
 ```
 
 - `activeRecording` is non-nil whenever `recordingState != .idle`. Its `kind` (and `activityName` / `sessionName`) say which recording view to show — on launch, and equally whenever a live screen needs to re-attach.
 - **Fresh and restored recordings are the same thing to a host (SB-2447).** Every recording runs as one SDK-owned task, whether a `record*(...)` call started it in this process or it was restored after a kill. `record*(...)` itself still returns / throws exactly as before, and cancelling the caller's `Task` still cancels the recording.
 - `awaitActiveRecordingCompletion()` waits on the recording in flight, live or restored, and throws what the `record*(...)` call would. It is how a host attaches a screen to a recording it doesn't hold the `Task` for; any number of callers may await the same recording. Returns immediately when nothing is in flight, so host VMs can call it unconditionally. Cancellation forwards to the recording. *Behaviour change:* before SB-2447 it returned immediately for a live (non-restored) recording, which a host could only read as "finished".
 - `cancelCurrentRecording()` cancels the recording in flight without submission, live or restored — the stop for a host that no longer holds the `Task`. *Behaviour change:* before SB-2447 it reached only restored recordings and was a no-op on a live one.
+  - **It is synchronous (SB-2835).** When it returns, `activeRecording` is `nil` and `recordingState` is `.idle`. The band stop is then attempted in the background, and armed for the next connect if the band is out of range; nothing waits on it. `recordingState` no longer passes through `.finalizing(.stoppingDevice)` on a cancel, on this call or when the caller's `Task` is cancelled. A recording that was already finalizing (End tapped, or the countdown ran out) is stored and submitted only if it finishes before the cancel.
+  - **It is `@MainActor`.** Call it from the main actor, or `await` it.
 
 The persisted envelope:
 
@@ -2366,6 +2404,14 @@ public func deleteUserPhoto() async throws
 > `sensorBio.userProfile?.location` and pass it back in on every update; sending `""` (or omitting it)
 > overwrites the stored value on the server.
 
+> **`photoURL` is the one exception, and it is owned by the photo calls.** `SB_UserProfileUpdate`
+> has no photo field: the picture is written only by `uploadUserPhoto` / `deleteUserPhoto`, which
+> update `userProfile.photoURL` in lockstep with the server. `updateUserProfile` and `refreshUser`
+> therefore do *not* let their response clear a photo URL the SDK already holds — a response that
+> carries one still wins (that is genuine drift, e.g. a photo set on another device), but one that
+> carries none leaves the known value alone. Without that, a profile save made shortly after an
+> upload could drop the photo the user had just set.
+
 ### 7.7 Goals
 
 Steps / calories / sleep are the customer-facing goal surface. `SB_Goals` is returned with those three targets/currents public; its workout / routine-goal members are Sensr-Bio-only and absent from the binary. It is `Equatable, Sendable`.
@@ -2422,13 +2468,32 @@ localized string.
 ```swift
 public func fetchActivityList() async throws -> SB_ActivityRecordingList
 public func fetchWorkoutRecordingInfo() async throws -> SB_WorkoutRecordingInfo
-public func fetchWorkoutSummary(date: Date, granularity: SB_SummaryGranularity, workoutType: SB_WorkoutType? = nil) async throws -> [SB_WorkoutItem]
+public func fetchWorkoutSummary(date: Date, granularity: SB_SummaryGranularity, workoutName: String, workoutTime: Date) async throws -> [SB_WorkoutSummaryMetric]
 public func fetchWorkoutDetail(workoutTime: Date) async throws -> SB_WorkoutDetail?
 public func fetchWorkoutTimeline(date: Date, searchTerm: String = "", filterType: SB_WorkoutEntryType = .all) async throws -> SB_WorkoutTimelineResult
 public func workoutTimelineUpdates(for date: Date) -> AsyncThrowingStream<SB_WorkoutTimelineResult, Error>
 public func modifyWorkout(action: SB_ModifyAction, date: Date, timestamp: Date, workoutName: String, params: [String: String] = [:]) async throws -> SB_ModifyOutcome
 public func fetchMeditationGraph(date: Date, sessionTimestamp: Int64) async throws -> SB_MeditationGraph
 ```
+
+#### Meditation summary counts sessions still uploading (SB-2832)
+
+For `workoutName` `"Meditation"`, `fetchWorkoutSummary`'s duration metric now
+includes finished sessions the server has not ingested yet: the same sessions
+`localRecordingEntries()` returns. Before this, a summary read right after a
+recording, such as the post-recording report, came back one session short and
+stayed that way until it was read again.
+
+- **Day:** the "Total Duration" value and that day's bar include them.
+- **Week / Month:** the affected days' bars and the "Avg. Duration" value
+  include them.
+- **Year,** and the HR / HRV / respiration / SpO2 metrics, are the server's
+  values unchanged until it catches up.
+
+While a local meditation is still in flight, the call also reads the first
+timeline page and reconciles against it, as `reconcileSubmissions(against:)`
+does, so a session the server already has is not counted twice. There is
+nothing to wire.
 
 #### Workout modifications (SB-2226)
 
@@ -2577,6 +2642,8 @@ Only the plain page-1 read is cached (`workout.timeline.page1`): no cursor, no s
 Page 1 is always "today", so the cache never *replaces* the network read the way a final past-date entry does (see [Caching](#caching)) — the value is the pre-yield paint and the offline fallback, not a skipped round trip.
 
 The cached copy has its **pagination cursor stripped**. A restored cursor would page the host into a window the server no longer recognises; with it empty, a host gating its infinite-scroll loader on `cursor != nil` simply has paging unavailable for the moment before the authoritative page lands, rather than wrong.
+
+A successful `modifyWorkout(action: .remove, …)` (outcome `.ok`, or `.notFound` — the row is gone either way) also **takes that workout out of the cached page** (SB-2867). Without it the next `workoutTimelineUpdates` paint re-showed the deleted row until the fresh page replaced it. Nothing to wire: delete as before, and the stale paint already matches.
 
 ### 7.10 Spot-check & recording metadata
 

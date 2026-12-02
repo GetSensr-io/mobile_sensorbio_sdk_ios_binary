@@ -44,7 +44,7 @@ In Xcode: **File → Add Package Dependencies…**, enter
 https://github.com/GetSensr-io/mobile_sensorbio_sdk_ios_binary.git
 ```
 
-choose **Exact Version** `5.0.0`, and add the `SensorBioSDK` library to your app target.
+choose **Exact Version** `6.0.0`, and add the `SensorBioSDK` library to your app target.
 
 Or, if your app is itself a Swift package:
 
@@ -52,7 +52,7 @@ Or, if your app is itself a Swift package:
 dependencies: [
     .package(
         url: "https://github.com/GetSensr-io/mobile_sensorbio_sdk_ios_binary.git",
-        exact: "5.0.0"
+        exact: "6.0.0"
     )
 ],
 targets: [
@@ -188,6 +188,42 @@ rest of the app shows the shape your app should actually have.
 `SDK_INTERFACE.md` documents breaking changes per release.
 
 ## Release notes
+
+### v6.0.0 — December 1, 2026
+
+This release changes two recording calls, so an existing integration may need
+the edits below before it builds against 6.0.0.
+
+**Breaking changes**
+
+- **`createActivitySession(activityName:startDate:duration:)` now `throws`.**
+  Inputs the server would refuse throw `SB_ManualActivityError`
+  (`.nonPositiveDuration`, `.startsBeforeEarliest(earliest:)`,
+  `.startsInFuture`) and nothing is queued, so they never turn into an upload
+  that can't sync. Add `try`. Bound your start-date picker to the new
+  `earliestManualActivityStart...Date()` and the date cases can't be reached.
+- **`cancelCurrentRecording()` is now `@MainActor` and finishes synchronously.**
+  Call it from the main actor, or `await` it. When it returns,
+  `activeRecording` is `nil` and `recordingState` is `.idle`; the band stop
+  happens in the background.
+
+**New**
+
+- **Active time on workout reports.** `headerMetrics` now always opens with
+  `Session Time` (the wall clock, renamed from `Session`) and `Active Time`
+  (the session less paused spans), then `Calories`. Step-based workouts carry
+  five tiles, so wrap the list rather than assume one row.
+  `SB_MeditationGraph.activeDuration` gives the same figure for meditations.
+- **Analytics:** new `device data key` and `device license fetch failed` events.
+
+**Behavior changes**
+
+- `signOut()` discards any recording in flight without submitting it.
+- A profile save no longer clears a photo the user has just uploaded.
+- Meditation summaries include sessions that are still uploading.
+- Deleting a workout removes it from the cached timeline right away.
+- Connecting no longer stalls on the sleep-algorithm license fetch: it gives up
+  after 8 seconds and tries again on the next connect.
 
 ### v5.0.0 — November 20, 2026
 
