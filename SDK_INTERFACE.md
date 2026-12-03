@@ -25,7 +25,7 @@ target. From another package:
 dependencies: [
     .package(
         url: "https://github.com/GetSensr-io/mobile_sensorbio_sdk_ios_binary.git",
-        exact: "6.0.0"
+        exact: "7.0.0"
     )
 ],
 targets: [
@@ -124,6 +124,27 @@ If either of the BLE-related entries is missing, you will see one of the followi
 - **No BLE prompt / `CBManager.authorization == .denied`** → `NSBluetoothAlwaysUsageDescription` is missing.
 - **App suspends mid-sync** → `bluetooth-central` is not in `UIBackgroundModes`.
 
+### 1.5 Privacy manifest
+
+Since 6.0.0, `SensorBioSDK.framework` ships its own `PrivacyInfo.xcprivacy` at the framework root, as Apple requires of third-party SDKs. Xcode merges it into your app's privacy report when you archive (**Product → Archive**, then **Generate Privacy Report** in the Organizer). There is nothing to configure. Do not copy these entries into your own app's manifest unless your app's own code uses the same APIs.
+
+It covers everything compiled into the framework, including the libraries bundled inside it:
+
+| Declaration | Value | Why |
+|---|---|---|
+| `NSPrivacyTracking` | `false` | The SDK does not track users and contacts no tracking domains. |
+| Collected data: Health | Linked to the user, not used for tracking. Purposes: app functionality, analytics, product personalization, other. | Biometrics measured by the wearable (heart rate, HRV, respiration, sleep). |
+| Collected data: Fitness | Same as Health. | Activity, workouts and steps. |
+| Collected data: Name, Email Address, User ID, Photos, Device ID, Coarse Location, Other Data (birthday, sex) | Linked to the user, not used for tracking. Purpose: app functionality. | Sent only when your app calls the API that carries it: `registerUser` and sign-in (email, user ID), `updateUserProfile` (name, birthday, sex, city/country), `uploadUserPhoto` (photo), and push registration and pairing (push token, band MAC address). |
+| `NSPrivacyAccessedAPICategoryUserDefaults` | `CA92.1` | The SDK keeps its own settings in a `UserDefaults` suite inside your app's container. |
+| `NSPrivacyAccessedAPICategoryFileTimestamp` | `C617.1` | The SDK reads and sets timestamps on its own data files inside your app's container. |
+
+Use the collected-data rows when you fill in your app's **App Privacy** details in App Store Connect.
+
+`PSP.xcframework` uses none of Apple's required-reason APIs and needs no manifest.
+
+> **SDK 5.0.0 and earlier** shipped without a manifest, and App Store Connect may flag your upload with ITMS-91053. Upgrade to 6.0.0 or later. If you can't upgrade yet, add the two `NSPrivacyAccessedAPITypes` entries above to your app's own `PrivacyInfo.xcprivacy`.
+
 ---
 
 ## 2. Lifecycle & Configuration
@@ -146,20 +167,49 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         // 1. Pin server environment (staging vs production)
         SB_SDK.environment = .production
 
-        // 2. (Optional) restore prior session from keychain
-        sensorBio.hydrateSession()
-
-        // 3. (Optional) bridge SDK logs into your own logging pipeline
+        // 2. (Optional) bridge SDK logs into your own logging pipeline
         SB_SDK.log
             .sink { level, file, function, line, message in
                 print("[SDK \(level)] \(message)  (\(file):\(line))")
             }
             .store(in: &cancellables)
 
+        // 3. A session the server rejects later is reported here, once.
+        //    Handle it exactly like `.needsRegistration` below.
+        sensorBio.reauthenticationRequired
+            .sink { Task { try? await reRegister() } }
+            .store(in: &cancellables)
+
         return true
     }
 }
+
+// 4. On launch and every time the app comes to the foreground:
+func refreshSession() async {
+    if await sensorBio.hydrateSession() == .needsRegistration {
+        try? await reRegister()
+    }
+}
+
+// One function for both places a session can need replacing.
+func reRegister() async throws {
+    SB_SDK.sdkCredentials = try await myBackend.mintSensorBioToken()  // see §5
+    _ = try await sensorBio.registerUser(userId: myUserId)
+}
 ```
+
+`hydrateSession()` is the only session call a host needs at launch and on foreground (SB-2974). It checks the stored session with the server and loads your organization's settings (firmware window included), then answers with one of two results:
+
+| Result | What it means | What you do |
+| --- | --- | --- |
+| `.signedIn(session)` | The server has not rejected this session. Online, it accepted the token during this call. Offline, the session is the one stored on this device. | Carry on. |
+| `.needsRegistration` | There is no session, or the server said it is dead. The SDK has already dropped the dead credential. | Mint a token, set `SB_SDK.sdkCredentials`, call `registerUser`. |
+
+There is no "couldn't check" result. Offline there is nothing to do differently (registering needs the network too), so the SDK keeps the stored session and keeps checking on its own: the first authenticated call that gets through loads any settings that are still missing, and one that finds the session dead fires `reauthenticationRequired`. Until your organization's settings have loaded for the signed-in user, the SDK reports no firmware update (`updateRequired` and `updateSuggested` stay `false`) instead of guessing.
+
+The SDK also runs its keychain setup by itself as it starts, including clearing a session left behind by a previous install of your app. You no longer call `SB_SDK.bootstrapKeychain()`; it is deprecated and does nothing extra.
+
+> **Migrating from `hydrateSession()` before SB-2974.** It was synchronous and only checked that a session was stored on the device, never whether the server still accepted it. It is now `async` and returns `SB_HydrateSessionResult`, so existing calls need `await` (it is `@discardableResult`, so a call that ignores the result still compiles once awaited). Call it on foreground too, not just at launch, and handle `.needsRegistration` and `reauthenticationRequired` with the same re-register function.
 
 ### 2.2 Static configuration knobs
 
@@ -309,7 +359,7 @@ public let deviceConnected:             PassthroughSubject<Void, Never>     // l
 public let deviceFullyConfigured:       PassthroughSubject<Void, Never>     // post-configure
 public let deviceLinkFailed:            PassthroughSubject<SB_DeviceLinkFailure, Never>  // server rejected the device-link (serial-enforced subscription)
 public let subscriptionLost:            PassthroughSubject<Void, Never>     // server rejected an authenticated RPC for no active subscription — host should alert + force logout (see §3.4.1)
-public let reauthenticationRequired:    PassthroughSubject<Void, Never>     // the SDK has no stored credential for an authenticated RPC — host should route to sign-in (see §3.4.2)
+public let reauthenticationRequired:    PassthroughSubject<Void, Never>     // the session is over: the server rejected it, or there is no credential to send — host should register / sign in again (see §3.4.2)
 
 // Sync
 public let syncCompleted:               PassthroughSubject<SB_SyncResult?, Never>  // a sync drained (see §3.4.3)
@@ -467,18 +517,30 @@ Manually-logged sessions (`createActivitySession`) fire neither — there is no 
 **`SB_MeditationGraph` no longer carries a meditation score** (SB-2153). `score`, `scoreFactors` and `scorePenalty`, the `SB_MeditationScore` / `SB_MeditationScoreFactor` / `SB_MeditationScorePenalty` types and the `SB_MeditationScoreProcessState` enum are all removed, along with the local port of the server's scoring model that populated them on the offline path. Nothing consumed them. The server still computes and returns a score on the wire, so a host that wants one reads it from the API directly.
 
 
-#### 3.4.2 `reauthenticationRequired` — no credential to send
+#### 3.4.2 `reauthenticationRequired` — the session is over
 
-Fires when the SDK is asked to make an **authenticated** RPC while no stored
-credential exists. The host should route the user to sign-in.
+Fires when the session can no longer be used, for either of two reasons. The
+host should register (or sign in) again — for an SDK-key host, the same
+function it runs on `hydrateSession()`'s `.needsRegistration`.
 
-This is a distinct failure from the two neighbouring ones, and the distinction
-is the point:
+* **The server rejected the session** (SB-2974). An authenticated call was
+  refused as unauthenticated and a token refresh could not fix it, or the
+  refresh token itself was rejected as invalid, expired or revoked. The SDK
+  drops the dead credential, `session` becomes `nil`, and the call that found
+  it throws `SB_AuthError.refreshTokenExpired`. Before SB-2974 iOS only threw
+  that error, and a background call discarded it, so nothing told the host.
+  The SDK does not sign out for you: your paired band and local data stay, so
+  the same user registering straight back in carries on where they were.
+* **No credential existed to send** — described below.
+
+A verdict about a credential that has since been replaced is ignored: a call
+that went out on the previous session and comes back after `registerUser` saved
+a new one does not touch the new one.
 
 | signal | what happened | who rejected |
 | -- | -- | -- |
 | `subscriptionLost` | live session, no active subscription | server |
-| `SB_AuthError.refreshTokenExpired` | refresh token rotated / revoked / expired | server |
+| `SB_AuthError.refreshTokenExpired` (thrown) + `reauthenticationRequired` | session rejected; a refresh could not renew it | server |
 | `reauthenticationRequired` | no credential existed to send | the SDK, before the wire |
 
 The SDK now refuses to dispatch an authenticated RPC without a credential
@@ -857,7 +919,8 @@ public func registerUser(
 ) async throws -> SB_RegisterUserOutcome
 
 // Session
-public func hydrateSession()                                          // restore from keychain
+@discardableResult
+public func hydrateSession() async -> SB_HydrateSessionResult          // launch + foreground: check the session with the server (see §2.1)
 public func signOut() async throws                                    // see side-effects note below
 public func generateTemporaryAuthToken() async throws -> String?
 
@@ -953,7 +1016,7 @@ public enum SB_RegisterUserOutcome: Sendable {
 
 #### When a session ends
 
-If a session dies beyond recovery — its refresh token expired after 60 days of inactivity, its SDK Key was revoked, or the token itself was revoked — the SDK surfaces `SB_AuthError.refreshTokenExpired`. Treat it as a sign-out: mint fresh credentials, set `SB_SDK.sdkCredentials`, and call `registerUser` again with the same `userId`. Because `registerUser` is register-**or**-login on `client_sdk_user_id`, that returns the same user to the same data, and the server's login path echoes the stored profile rather than overwriting it with whatever demographics you pass.
+If a session dies beyond recovery — its refresh token expired after 60 days of inactivity, its SDK Key was revoked, or the token itself was revoked — the SDK tells you in one of two places: `hydrateSession()` returns `.needsRegistration`, or, if it is found mid-use, `reauthenticationRequired` fires (and the call that found it throws `SB_AuthError.refreshTokenExpired`). Either way: mint fresh credentials, set `SB_SDK.sdkCredentials`, and call `registerUser` again with the same `userId`. Because `registerUser` is register-**or**-login on `client_sdk_user_id`, that returns the same user to the same data, and the server's login path echoes the stored profile rather than overwriting it with whatever demographics you pass.
 
 The SDK deliberately does not do this for you. Rebuilding a session needs a freshly minted single-use token; the SDK cannot mint one, and an earlier version that kept a host closure around to mint from is exactly what required your SDK Key to be on the device.
 
@@ -963,7 +1026,9 @@ The SDK deliberately does not do this for you. Rebuilding a session needs a fres
 | --- | --- | --- |
 | Access token expires (15 min) | SDK refreshes and retries | Nothing |
 | Refresh token rotates | SDK | Nothing |
-| Refresh chain dies (60-day inactivity, revoked, SDK Key revoked) | You | `SB_AuthError.refreshTokenExpired` → mint fresh credentials, set `sdkCredentials`, `registerUser` again |
+| Server rejects the session but a refresh renews it | SDK refreshes and retries | Nothing |
+| Refresh chain dies (60-day inactivity, revoked, SDK Key revoked) | You | `.needsRegistration` from `hydrateSession()`, or `reauthenticationRequired` → mint fresh credentials, set `sdkCredentials`, `registerUser` again |
+| App reinstalled (the keychain outlives the app) | SDK clears the leftover session at startup | `.needsRegistration` from `hydrateSession()` |
 
 ---
 
@@ -2476,24 +2541,40 @@ public func modifyWorkout(action: SB_ModifyAction, date: Date, timestamp: Date, 
 public func fetchMeditationGraph(date: Date, sessionTimestamp: Int64) async throws -> SB_MeditationGraph
 ```
 
-#### Meditation summary counts sessions still uploading (SB-2832)
+#### Workout summary counts sessions still uploading (SB-2832, SB-2944)
 
-For `workoutName` `"Meditation"`, `fetchWorkoutSummary`'s duration metric now
-includes finished sessions the server has not ingested yet: the same sessions
-`localRecordingEntries()` returns. Before this, a summary read right after a
-recording, such as the post-recording report, came back one session short and
-stayed that way until it was read again.
+`fetchWorkoutSummary`'s duration metric now includes finished sessions of
+`workoutName` that the server has not ingested yet: the same sessions
+`localRecordingEntries()` returns. This started with `"Meditation"` (SB-2832)
+and now covers every activity, matched by name (case-insensitive). Before this,
+a summary read right after a recording, such as the post-recording report, came
+back one session short. For the first session of an activity in the window it
+came back **empty**, so the report had no "Total Duration" tile at all until it
+was reopened.
 
 - **Day:** the "Total Duration" value and that day's bar include them.
 - **Week / Month:** the affected days' bars and the "Avg. Duration" value
   include them.
-- **Year,** and the HR / HRV / respiration / SpO2 metrics, are the server's
-  values unchanged until it catches up.
+- **No duration metric from the server:** one is added, named as the server
+  names it ("Total Duration" for `.day`, "Avg. Duration" otherwise, unit
+  `"Minutes"`), with zeroed datapoints over the server's window (7 days for
+  `.day` / `.week`, 31 for `.month`) plus the local sessions. The rest of the
+  array is the server's.
+- **Year,** and every other metric (calories, steps, HR, HRV, respiration,
+  SpO2…), are the server's values unchanged until it catches up.
 
-While a local meditation is still in flight, the call also reads the first
-timeline page and reconciles against it, as `reconcileSubmissions(against:)`
-does, so a session the server already has is not counted twice. There is
-nothing to wire.
+A session's duration is its wall-clock length, which is what the server files
+for it at ingest, so the value does not change when the server catches up.
+`avgValue` is in fractional minutes for both the server and the local part, so
+`avgValue * 60` is the duration in seconds.
+
+When this device recorded a matching session in the last six hours, the call
+also reads the first timeline page and leaves out any session whose server
+entry already carries a duration, so a session the server has counted is not
+counted twice. A server entry with no duration yet (the "Processing" row the
+timeline shows straight after a recording) does not count: the server lists a
+session minutes before its summary includes it. This read does not reconcile
+submissions. There is nothing to wire.
 
 #### Workout modifications (SB-2226)
 
@@ -2833,13 +2914,23 @@ import SensorBioSDK
 
 @main
 struct DemoApp: App {
+    @Environment(\.scenePhase) private var scenePhase
+
     init() {
         SB_SDK.environment = .production
-        sensorBio.hydrateSession()
     }
 
     var body: some Scene {
         WindowGroup { RootView() }
+            // Launch and every foreground: check the session, re-register if needed.
+            .onChange(of: scenePhase, initial: true) { _, phase in
+                guard phase == .active else { return }
+                Task {
+                    if await sensorBio.hydrateSession() == .needsRegistration {
+                        try? await reRegister()   // mint a token, set sdkCredentials, registerUser (§2.1)
+                    }
+                }
+            }
     }
 }
 

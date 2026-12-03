@@ -44,7 +44,7 @@ In Xcode: **File → Add Package Dependencies…**, enter
 https://github.com/GetSensr-io/mobile_sensorbio_sdk_ios_binary.git
 ```
 
-choose **Exact Version** `6.0.0`, and add the `SensorBioSDK` library to your app target.
+choose **Exact Version** `7.0.0`, and add the `SensorBioSDK` library to your app target.
 
 Or, if your app is itself a Swift package:
 
@@ -52,7 +52,7 @@ Or, if your app is itself a Swift package:
 dependencies: [
     .package(
         url: "https://github.com/GetSensr-io/mobile_sensorbio_sdk_ios_binary.git",
-        exact: "6.0.0"
+        exact: "7.0.0"
     )
 ],
 targets: [
@@ -188,6 +188,37 @@ rest of the app shows the shape your app should actually have.
 `SDK_INTERFACE.md` documents breaking changes per release.
 
 ## Release notes
+
+### v7.0.0 — December 3, 2026
+
+This release changes how a stored session is restored, so an existing
+integration needs the edit below before it builds against 7.0.0.
+
+**Breaking changes**
+
+- **`hydrateSession()` is now `async` and checks the session with the server.**
+  It returns `SB_HydrateSessionResult` (`@discardableResult`), so add `await`.
+  Call it on launch and every time the app comes to the foreground. When it
+  returns `.needsRegistration`, mint fresh credentials and call `registerUser`
+  again, the same thing you do for `reauthenticationRequired`. Until now a
+  session the server had already rejected (common after a reinstall) still
+  showed as signed in.
+
+**New**
+
+- **Privacy manifest.** `SensorBioSDK.framework` now ships its own
+  `PrivacyInfo.xcprivacy`. `SDK_INTERFACE.md` § 1.5 lists what it declares, for
+  your App Store privacy answers.
+
+**Behavior changes**
+
+- Connecting and setting up a band now runs on a single timeout. A setup
+  timer left over from an earlier attempt can no longer drop a newer
+  connection 15 seconds later.
+- Until the org's settings have loaded, firmware checks report no update. They
+  no longer fall back to the SDK's built-in baseline.
+- Workout summaries for every activity now include sessions that are still
+  uploading, not just meditations.
 
 ### v6.0.0 — December 1, 2026
 

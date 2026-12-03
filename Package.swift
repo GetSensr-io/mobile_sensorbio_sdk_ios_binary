@@ -38,7 +38,7 @@
 //
 import PackageDescription
 
-let version = "6.0.0"
+let version = "7.0.0"
 let releaseBase = "https://github.com/GetSensr-io/mobile_sensorbio_sdk_ios_binary/releases/download"
 
 let package = Package(
@@ -54,7 +54,7 @@ let package = Package(
         .binaryTarget(
             name: "SensorBioSDK",
             url: "\(releaseBase)/v\(version)/SensorBioSDK.xcframework.zip",
-            checksum: "dd31ca1b8f2b508b0e855d2316854fc7c82f76e4c4ff57f870654b591291be27"
+            checksum: "f44a0f7b45dd8b8475ca23079228dfa13821b9bc419f22c6838776f4411271ec"
         ),
         // Philips sleep library (PSP). Ships separately because it is a
         // dynamic library and cannot be absorbed into the static SDK the way
@@ -62,7 +62,7 @@ let package = Package(
         .binaryTarget(
             name: "PSP",
             url: "\(releaseBase)/v\(version)/PSP.xcframework.zip",
-            checksum: "5c6e3678e9cdb9f11429e96be1a418600e7519e5daa644785edb26710d6a2692"
+            checksum: "ca66346b2f236af026608fa62a9b33aecc4f4957d013bb8b28975fcf71dbfc5f"
         ),
         // Link carrier. A `binaryTarget` cannot express dependencies or
         // linker settings on its own, so the product points at this instead
