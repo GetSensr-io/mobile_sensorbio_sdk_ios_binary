@@ -18,14 +18,12 @@ final class DashboardState {
         do {
             data = try await sensorBio.fetchDashboardData(date: date, tzOffset: tzOffset)
         } catch SB_AuthError.refreshTokenExpired {
-            // Reaching here now means recovery itself failed. Access-token
-            // expiry is refreshed transparently, and a dead refresh chain is
-            // rebuilt transparently too — the SDK mints a fresh token through
-            // `SB_SDK.sdkTokenProvider` and logs the same user back in. This
-            // case is what's left: no provider, or the provider declined (no
-            // key saved, backend down, host's own user no longer authenticated).
-            // The session really is over, so sign out and route to Register.
-            try? await sensorBio.signOut()
+            // The server rejected the session and a refresh could not renew it.
+            // Nothing to do here (SB-2974): the SDK has already dropped the
+            // credential, cleared `session` — which sends ContentView back to
+            // Register — and fired `reauthenticationRequired`. No `signOut()`:
+            // that would unpair the band, and the same user registering straight
+            // back in should keep it.
         } catch {
             errorMessage = error.localizedDescription
         }
