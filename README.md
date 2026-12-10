@@ -44,7 +44,7 @@ In Xcode: **File → Add Package Dependencies…**, enter
 https://github.com/GetSensr-io/mobile_sensorbio_sdk_ios_binary.git
 ```
 
-choose **Exact Version** `7.0.0`, and add the `SensorBioSDK` library to your app target.
+choose **Exact Version** `7.2.0`, and add the `SensorBioSDK` library to your app target.
 
 Or, if your app is itself a Swift package:
 
@@ -52,7 +52,7 @@ Or, if your app is itself a Swift package:
 dependencies: [
     .package(
         url: "https://github.com/GetSensr-io/mobile_sensorbio_sdk_ios_binary.git",
-        exact: "7.0.0"
+        exact: "7.2.0"
     )
 ],
 targets: [
@@ -188,6 +188,50 @@ rest of the app shows the shape your app should actually have.
 `SDK_INTERFACE.md` documents breaking changes per release.
 
 ## Release notes
+
+### v7.2.0 — December 10, 2026
+
+This release covers 7.1.0 and 7.2.0. It removes the workout GPS API, so an
+integration that reads it needs the edit below.
+
+**Breaking changes**
+
+- **No GPS on workouts.** `SB_WorkoutEntry.gps`, `SB_WorkoutDetail.gpsData`,
+  `SB_GPSData` and `SB_GPSPoint` are removed; the SDK never recorded location.
+  Delete any reads of `.gps` / `.gpsData` and any `gps:` / `gpsData:`
+  initializer arguments.
+
+**New**
+
+- **Signal Studio notifications.** `fetchSignalStudioNotifications(date:)`
+  returns the user's fired signals for a day, and
+  `submitSignalStudioFeedback(eventId:action:)` records their response,
+  including muting a signal for a while (§ 7.13).
+- **`getDevicePackets` works in online mode too.** Raw device data is kept on
+  the phone for 48 hours, whether or not it is also uploaded, so you can
+  collect it as CSV in either mode.
+
+**Behavior changes**
+
+- **Failed firmware updates need no reset from you.** On band firmware before
+  2.8.0, `updateFirmware` now sends the band the reset it needs before it
+  throws. `.deviceResetRequired` is now retryable (`canRetry == true`): try
+  again once the band reconnects. Don't call `reset()` after a failed update.
+- **`reset()` is a factory reset.** The band deletes its settings and any
+  unsynced data, then reboots. The docs used to call it a plain reset.
+- **Detected activities stay until they're answered**, including past
+  midnight, instead of being dropped at the end of the day.
+- **Countdown sessions end at their target**, however late the stop arrives.
+- **Recordings submit only after their data has uploaded**, and the SDK
+  reconnects promptly when the network comes back.
+
+**Improvements**
+
+- Raw band data waiting to upload is encrypted on the device, and
+  `signOut()` deletes the store files themselves.
+- New analytics: `device sync overlap` events, and a `phase` / `progress` on
+  `device firmware update failed`.
+- The customer interface no longer exposes CryptoKit.
 
 ### v7.0.0 — December 3, 2026
 
