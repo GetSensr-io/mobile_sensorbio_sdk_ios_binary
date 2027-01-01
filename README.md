@@ -44,7 +44,7 @@ In Xcode: **File → Add Package Dependencies…**, enter
 https://github.com/GetSensr-io/mobile_sensorbio_sdk_ios_binary.git
 ```
 
-choose **Exact Version** `7.2.0`, and add the `SensorBioSDK` library to your app target.
+choose **Exact Version** `8.0.0`, and add the `SensorBioSDK` library to your app target.
 
 Or, if your app is itself a Swift package:
 
@@ -52,7 +52,7 @@ Or, if your app is itself a Swift package:
 dependencies: [
     .package(
         url: "https://github.com/GetSensr-io/mobile_sensorbio_sdk_ios_binary.git",
-        exact: "7.2.0"
+        exact: "8.0.0"
     )
 ],
 targets: [
@@ -188,6 +188,47 @@ rest of the app shows the shape your app should actually have.
 `SDK_INTERFACE.md` documents breaking changes per release.
 
 ## Release notes
+
+### v8.0.0 — December 31, 2026
+
+This release removes three methods and marks some calls `@MainActor`, so an
+integration that uses them needs the edits below.
+
+**Breaking changes**
+
+- **`requestPasswordReset(email:)` and `SB_RequestPasswordResetOutcome` are
+  removed.** Users created with `registerUser` have no Sensor Bio password to
+  reset. Delete the call.
+- **`submitInsightsFeedback(insightId:feedback:)` is removed.** There is no
+  replacement. `SB_InsightFeedback` stays as a field on insights.
+- **`fetchRangeSpO2`, `rangeSpO2Updates`, `SB_SpO2RangeTrending` and
+  `SB_SpO2RangeGraph` are removed.** Use `fetchDailySpO2`, `dailySpO2Updates`
+  or `getSpO2(date:)`.
+- **Some calls are now `@MainActor`:** `finishCurrentRecording()`,
+  `pauseRecording()`, `resumeRecording()`, `endCoherence()`,
+  `removeDeviceFromPairedDevices(_:)`, `clearPairedDevice()` and
+  `reclassifyPairedDevice(macAddress:name:type:)`. Calls from the main actor
+  don't change; from anywhere else, `await` them.
+
+**Behavior changes**
+
+- **Read the SDK's published properties on the main thread.** The SDK now
+  publishes them all there. Reading or subscribing from a background thread
+  can crash.
+- **Sleep detection rules changed.** Sleeps under 20 minutes are no longer
+  dropped for their length, and a merged sleep replaces every stored sleep it
+  overlaps, which prevents duplicate nights. `sleepStored` fires only once a
+  sleep is actually stored.
+
+**New**
+
+- **The `spo2` stream now delivers readings** when the band reports a valid
+  SpO2 (70–100%). It was declared before but never sent anything.
+
+**Fixes**
+
+- Fixed a crash that could happen when uploads failed while the server was
+  unreachable.
 
 ### v7.2.0 — December 10, 2026
 
