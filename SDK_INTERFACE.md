@@ -25,7 +25,7 @@ target. From another package:
 dependencies: [
     .package(
         url: "https://github.com/GetSensr-io/mobile_sensorbio_sdk_ios_binary.git",
-        exact: "7.2.0"
+        exact: "8.0.0"
     )
 ],
 targets: [
@@ -253,6 +253,8 @@ public let sensorBio = SB_SDK.shared
 
 Subscribe via `sensorBio.$propertyName` or read directly. All are read-only from the app's perspective.
 
+**Threading (SB-3174) ⚠️ interface change.** The SDK publishes every one of these properties on the main thread. Read them and subscribe to them on the main thread too, from a `@MainActor` context, or move to main with `.receive(on: DispatchQueue.main)` before your own code touches the values. Combine's `@Published` is not thread-safe: reading a property, or subscribing to `$property`, from a background thread or the Swift concurrency pool while the SDK writes it can crash in `os_unfair_lock_lock`. If you need a value off main, copy it out on main first and pass the copy along. The SDK functions that write these properties directly are `@MainActor`: `finishCurrentRecording()`, `endCoherence()`, `pauseRecording()`, `resumeRecording()`, `removeDeviceFromPairedDevices(_:)`, `clearPairedDevice()` and `reclassifyPairedDevice(macAddress:name:type:)`. Calls from the main actor are unchanged; from anywhere else, `await` them.
+
 **Session & user**
 
 | Property | Type | Description |
@@ -374,7 +376,7 @@ public let analyticsEvents:             PassthroughSubject<SB_AnalyticsEvent, Ne
 public let hr:    PassthroughSubject<(Int, Int),     Never>                 // bpm
 public let hrv:   PassthroughSubject<(Int, Int),     Never>                 // ms
 public let rr:    PassthroughSubject<(Int, Int),     Never>                 // breaths/min
-public let spo2:  PassthroughSubject<(Int, Float),   Never>                 // %
+public let spo2:  PassthroughSubject<(Int, Float),   Never>                 // % — from the band's PPG metrics results (no SpO2 streaming packet); valid 70–100 only, stamped on arrival
 public let snr:   PassthroughSubject<(Int, Float),   Never>                 // dB
 public let bbi:   PassthroughSubject<(Int64, Int),   Never>                 // ms
 public let ppg:   PassthroughSubject<(Int64, Float), Never>                 // raw
@@ -389,7 +391,7 @@ public let spotCheckReport:             PassthroughSubject<SB_SpotCheckReportEve
 public let activityReport:              PassthroughSubject<SB_WorkoutDetail, Never>          // local report, at finalize
 public let meditationReport:            PassthroughSubject<SB_MeditationGraph, Never>        // local report, at finalize
 public let biometricRecordProcessed:    PassthroughSubject<Void, Never>
-public let sleepStored:                 PassthroughSubject<Void, Never>              // once per newly decoded, non-overlapping sleep (before upload)
+public let sleepStored:                 PassthroughSubject<Void, Never>              // once per newly decoded and stored, non-overlapping sleep (before upload)
 public let sleepDetected:               PassthroughSubject<SB_DetectedSleep, Never>  // once per valid, non-overlapping on-device sleep stored (start/end epoch ms)
 public let sleepUploaded:               PassthroughSubject<Void, Never>              // a stored sleep reached the server (pairs with sleepStored)
 ```
@@ -398,7 +400,10 @@ public let sleepUploaded:               PassthroughSubject<Void, Never>         
 Before, a non-overlapping sleep sent both twice: `sleepStored` from two sites in
 the decode pass, and `sleepDetected` once at decode (for every session, overlapping
 or not) and again when the session was stored. A sleep that overlaps one already on
-record sends neither.
+record sends neither. Both fire only once the sleep is actually stored (SB-3198): a
+sleep the decode drops — no stages, too few stages, or nothing left after the
+spurious-sleep correction — sends neither. `sleepStored` used to fire earlier, before
+the decode had decided.
 
 #### 3.4.1 `subscriptionLost` and the subscription block
 
@@ -590,9 +595,8 @@ Behaviour a host can rely on:
 * The RPCs the server itself treats as unauthenticated are **never** blocked by
   this guard — they carry no auth header at all, by design, because they run
   before a session exists: `login`, `createUser`, `validateAccountRequirements`
-  (activation code), `checkEmailAvailability`, and `requestPasswordReset`
-  (plus the internal code-based `requestPasswordResetCode` /
-  `resetPasswordWithCode`). Everything else on the surface requires a valid
+  (activation code), `checkEmailAvailability`, and the internal code-based
+  `requestPasswordResetCode` / `resetPasswordWithCode`. Everything else on the surface requires a valid
   session. SB-2135: four of those were still dispatching through the
   authenticated path, so on a fresh install the guard refused them and
   sign-up failed at the e-mail step.
@@ -981,7 +985,6 @@ public func signOut() async throws                                    // see sid
 public func generateTemporaryAuthToken() async throws -> String?
 
 // Password
-public func requestPasswordReset(email: String) async throws -> SB_RequestPasswordResetOutcome  // ⚠️ link-based; slated for removal — see internal-only code-based reset below
 public func changePassword(currentPassword: String, newPassword: String) async throws -> SB_ChangePasswordOutcome
 
 // Agreements (ToS / Health Data)
@@ -989,6 +992,15 @@ public func shouldRequestAgreement(type: SB_AgreementType) async throws -> SB_Ag
 public func acceptAgreements(tosVersion: String, healthDataVersion: String) async throws
 public func acceptCurrentAgreements() async throws
 ```
+
+> **Removed: `requestPasswordReset(email:)` and `SB_RequestPasswordResetOutcome` (SB-3167) ⚠️ breaking.**
+> The link-based reset email (`ForgetPassword`) is gone from the SDK. There is
+> no public replacement, because a user created through `registerUser` has no
+> Sensor Bio password to reset: your app authenticates them, so password
+> recovery stays in your own login flow. Delete the call and any handling of
+> `SB_RequestPasswordResetOutcome`. First-party apps that sign users in with a
+> Sensor Bio email and password use the code-based flow below
+> (`requestPasswordResetCode` + `resetPasswordWithCode`).
 
 
 
@@ -1332,9 +1344,9 @@ sensorBio.beginPairing()
 ```swift
 public func connect(_ id: String)                          // manual reconnect; not needed for pairing
 public func disconnect(_ id: String? = nil)
-public func removeDeviceFromPairedDevices(_ id: String)    // unpair: also clears the persisted store; sends the "device removed" analytics event (§3.4.4)
-public func clearPairedDevice()                            // wipe the paired snapshot (e.g. fresh-onboarding reset)
-public func reclassifyPairedDevice(macAddress: String, name: String, type: SB_BluetoothDeviceType)
+@MainActor public func removeDeviceFromPairedDevices(_ id: String)    // unpair: also clears the persisted store; sends the "device removed" analytics event (§3.4.4)
+@MainActor public func clearPairedDevice()                            // wipe the paired snapshot (e.g. fresh-onboarding reset)
+@MainActor public func reclassifyPairedDevice(macAddress: String, name: String, type: SB_BluetoothDeviceType)
 public internal(set) var isSigningOut: Bool                // true from signOut() until the next registerUser
 ```
 
@@ -1456,11 +1468,13 @@ public func recordActivity(
     minDuration: TimeInterval
 ) async throws
 
-public func finishCurrentRecording()        // signal: "user tapped End Recording"; persists the stop intent synchronously
+@MainActor public func finishCurrentRecording()  // signal: "user tapped End Recording"; persists the stop intent synchronously
 
-public func pauseRecording()                // freeze the timer + stop the device stream
-public func resumeRecording()               // restart the device stream + resume the timer
+@MainActor public func pauseRecording()     // freeze the timer + stop the device stream
+@MainActor public func resumeRecording()    // restart the device stream + resume the timer
 ```
+
+`finishCurrentRecording()`, `pauseRecording()` and `resumeRecording()` are `@MainActor` (SB-3174) ⚠️ interface change, like `cancelCurrentRecording()`: they change state the recording loop reads on the main actor. They stay synchronous. An End or Pause button already calls them from the main actor; from anywhere else, `await` them.
 
 `recordActivity(...)` is open-ended — it has no `duration:` parameter and runs until `finishCurrentRecording()` flips or the calling `Task` cancels. `recordingState` publishes `.recording(elapsed:, target: nil)` so countdown UIs render count-up format from the `nil` target.
 
@@ -1621,7 +1635,7 @@ public func startCoherence(
     minDuration: TimeInterval
 ) async throws                                     // returns once finalized: at the target, or after endCoherence()
 
-public func endCoherence()                         // end early; same as finishCurrentRecording()
+@MainActor public func endCoherence()              // end early; same as finishCurrentRecording()
 
 public let coherence: PassthroughSubject<SB_CoherenceReading, Never>
 @Published public internal(set) var coherenceHistory: [Double?]   // one alignment per second since the start; nil = no reading
@@ -2020,8 +2034,14 @@ public func fetchRangeRR(date: Date, granularity: SB_ViewGranularity, forceRemot
 
 // 🚧 WIP
 public func fetchDailySpO2(date: Date, forceRemote: Bool = false)                                     async throws -> SB_BiometricDailyTrending
-public func fetchRangeSpO2(date: Date, granularity: SB_ViewGranularity, forceRemote: Bool = false)    async throws -> SB_SpO2RangeTrending
 ```
+
+> **Removed: `fetchRangeSpO2` / `rangeSpO2Updates`, `SB_SpO2RangeTrending` and
+> `SB_SpO2RangeGraph` (SB-3167) ⚠️ breaking.** No first-party app read the SpO2
+> week / month / year graph, so the SDK no longer calls `GetSPO2TrendingGraph`.
+> SpO2 is day only: `fetchDailySpO2` / `dailySpO2Updates` for the server's day,
+> `getSpO2(date:)` for the on-device day. A cached range response from an older
+> build is simply never read again.
 
 #### One daily shape for all four metrics (SB-1737) ⚠️ breaking
 
@@ -2073,7 +2093,7 @@ points (sleep biometrics, workout, activity, meditation, spot check) now hands
 back `(timestamp, value)` only.
 
 Range graphs lose `improvementVsBaseline` too, spell `Avg` out
-(`averageBpm` / `average` / `averageBrpm` / `averageSpo2`, `rolling7DayAverage`),
+(`averageBpm` / `average` / `averageBrpm`, `rolling7DayAverage`),
 and `SB_HRVRangeGraph.rawBaseline` is dropped as a duplicate of `baseline`.
 
 Cached responses from an older build fail to decode once, are deleted, and
@@ -2301,7 +2321,7 @@ For the dashboard's latest value you don't need these: the dashboard read alread
 
 #### On-device SpO2 and skin temperature (SB-1433) ⚠️ interface change
 
-`getSpO2(date:)` reads a day **from the device only**, and `getSkinTemperature(date:)` reads it **local-first** (see [Skin temperature reads](#skin-temperature-reads)). Neither throws, both keep working in offline mode (where `getSkinTemperature` makes no network call either), and each returns `nil` when the day has no readings. Both are day only; `fetchRangeSpO2` and `fetchRangeTemperature` are the server week / month / year reads.
+`getSpO2(date:)` reads a day **from the device only**, and `getSkinTemperature(date:)` reads it **local-first** (see [Skin temperature reads](#skin-temperature-reads)). Neither throws, both keep working in offline mode (where `getSkinTemperature` makes no network call either), and each returns `nil` when the day has no readings. Both are day only. `fetchRangeTemperature` is the server week / month / year temperature read; SpO2 has none (SB-3167 removed `fetchRangeSpO2`).
 
 - **SpO2** aggregates the SpO2 slot of the local `PPGResult` rows (the same per-epoch rows as HR / HRV / RR). Only readings the band flagged valid **and** greater than zero count. Values are percent.
 - **Skin temperature** aggregates the local temperature rows, falling back to the server only for a day with none on the device. Values are Celsius; converting for display is the host's job.
@@ -2493,7 +2513,7 @@ public struct SB_SleepDisturbancePoint: Codable, Equatable, Sendable {
 
 `getSleepDetail` / `getSleepSessions` / the three graph reads `throw` only on the server-backed path (e.g. `SB_AuthError.missingAuthToken` when signed out); the pure-local path never touches the network. (Ported to match Android's local-first sleep, SB-1677/SB-1678.)
 
-### 7.5 Insights — personal + population + feedback
+### 7.5 Insights — personal + population
 
 ```swift
 public func fetchNewInsights() async throws -> SB_NewInsights
@@ -2502,8 +2522,13 @@ public func fetchPopulationInsights(
     ageStart: Int32, ageEnd: Int32,
     gender: SB_PopulationGender, metricType: SB_PopulationMetricType
 ) async throws -> (histogram: SB_PopulationInsightsHistogram?, radarChart: SB_PopulationInsightsRadarChart?)
-public func submitInsightsFeedback(insightId: Int64, feedback: SB_InsightFeedback) async throws
 ```
+
+> **Removed: `submitInsightsFeedback(insightId:feedback:)` (SB-3167) ⚠️ breaking.**
+> No first-party app sent insight feedback, so the SDK no longer calls
+> `ProvideNewInsightsFeedback`. `SB_InsightFeedback` stays: it is still the
+> server's read-back on each insight (`SB_NewInsights.feedback`). Delete any
+> call to the method; there is no replacement.
 
 `SB_PopulationInsightsHistogram` carries the user's value as numbers so the host can build and localize the insight message itself (SB-2618). The server's `insightText` is deprecated on the wire (SB-2589) but still populated; fall back to it when `insightValue == 0` (an older server that doesn't send the numeric fields — proto3 scalars have no presence).
 
